@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: po-token-server
+    runtime: node
+    plan: free
+    buildCommand: npm install && curl -L -o bgutil-pot https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/latest/download/bgutil-pot-linux-x86_64 && chmod +x bgutil-pot
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production

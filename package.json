@@ -1,0 +1,1 @@
+{"description":"YouTube PO token provider server (Rust bgutil-pot) hosted on Render via a Node.js supervisor.","engines":{"node":">=18"},"main":"index.js","name":"po-token-server","scripts":{"start":"node index.js"},"version":"1.0.0"}
