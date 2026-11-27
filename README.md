@@ -21,6 +21,11 @@ release at build time (see `render.yaml`) or on first start if missing.
   token for that video: `{"poToken": "...", "contentBinding": "...",
   "expiresAt": "..."}`. With an empty body it returns a token bound to a
   fresh visitor data value.
+- `POST /youtubei` forwards an InnerTube player request body to
+  `https://www.youtube.com/youtubei/v1/player` and returns YouTube's
+  response, so the call goes out from this server's address instead of
+  from a blocked datacenter address. DNS is resolved via Cloudflare
+  1.1.1.1.
 
 ## Notes
 
