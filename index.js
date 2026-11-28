@@ -89,10 +89,13 @@ async function startWarp() {
 }
 
 // Run yt-dlp -j for a URL and pick a direct download URL.
-// type: 'audio' or 'video'. Returns { title, thumbnail, duration, download, format, site }.
-function runYtdlp(url, type) {
+// type: 'audio' or 'video'. client: optional YouTube player client
+// ('android', 'ios', 'tv', 'web', ...). Returns
+// { title, thumbnail, duration, download, format, site }.
+function runYtdlp(url, type, client) {
   return new Promise((resolve, reject) => {
     const args = ['-j', '--no-playlist', '--no-warnings', '--socket-timeout', '30'];
+    if (client && client !== 'default') args.push('--extractor-args', 'youtube:player_client=' + client);
     if (warpProxyUrl) args.push('--proxy', warpProxyUrl);
     args.push(url);
     const child = spawn(YTDLP_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -226,6 +229,7 @@ const server = http.createServer((req, res) => {
       }
       const url = body.url;
       const type = body.type === 'video' ? 'video' : 'audio';
+      const client = (typeof body.client === 'string' && /^[a-z0-9_]+$/.test(body.client)) ? body.client : 'default';
       if (!url || typeof url !== 'string' || !/^https?:\/\/(www\.)?(youtube\.com|youtu\.be)\//.test(url)) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'a YouTube URL is required' }));
@@ -237,7 +241,7 @@ const server = http.createServer((req, res) => {
         return;
       }
       try {
-        const result = await runYtdlp(url, type);
+        const result = await runYtdlp(url, type, client);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(result));
       } catch (e) {
