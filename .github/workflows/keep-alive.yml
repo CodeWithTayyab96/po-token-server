@@ -1,0 +1,24 @@
+name: Keep Render Alive
+
+# Keeps the free Render web service awake. Render spins a free service down
+# after 15 minutes of inactivity, so this pings /ping on a schedule that
+# stays under 14 minutes between hits.
+#
+# Cron fires every 10 minutes, then a random sleep of 0-180 seconds spreads
+# the actual ping, so the gap between pings is 7-13 minutes, always under 14.
+# Pattern from the Render keep-alive guides on GitHub (cron-job / GitHub
+# Actions pinger), with the random delay added for the under-14-minute bound.
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Random delay then ping
+        run: |
+          sleep $((RANDOM % 181))
+          curl -fsS https://po-token-server.onrender.com/ping || echo "Ping failed or waking up"
