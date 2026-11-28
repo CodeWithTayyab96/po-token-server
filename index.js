@@ -89,7 +89,7 @@ const server = http.createServer((req, res) => {
     forward(req, res, YT_PLAYER, {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
       'X-YouTube-Client-Name': '1',
-      'X-YouTube-Client-Version': '2.20241120.00.00',
+      'X-YouTube-Client-Version': '2.20261125.00.00',
       'Origin': 'https://www.youtube.com',
       'Referer': 'https://www.youtube.com/',
     });
