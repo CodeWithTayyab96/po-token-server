@@ -3,7 +3,7 @@ services:
     name: po-token-server
     runtime: node
     plan: free
-    buildCommand: npm install && curl -L -o bgutil-pot https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/latest/download/bgutil-pot-linux-x86_64 && chmod +x bgutil-pot
+    buildCommand: npm install && curl -L -o bgutil-pot https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/latest/download/bgutil-pot-linux-x86_64 && chmod +x bgutil-pot && curl -L -o yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp && chmod +x yt-dlp
     startCommand: npm start
     envVars:
       - key: NODE_ENV
