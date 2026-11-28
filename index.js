@@ -190,6 +190,16 @@ function readJsonBody(req) {
 
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://localhost');
+  if (u.pathname === '/status' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      warp: !WARP_ENABLED ? 'disabled' : (warpProxyUrl ? 'up' : 'down'),
+      warpProxy: warpProxyUrl,
+      ytdlp: fs.existsSync(YTDLP_BIN),
+      uptime: Math.round(process.uptime()),
+    }));
+    return;
+  }
   if (u.pathname === '/ping' || u.pathname === '/get_pot') {
     forward(req, res, 'http://127.0.0.1:' + INTERNAL_PORT + u.pathname + u.search);
     return;
