@@ -3,7 +3,7 @@ services:
     name: po-token-server
     runtime: node
     plan: free
-    buildCommand: npm install && curl -L -o bgutil-pot https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/latest/download/bgutil-pot-linux-x86_64 && chmod +x bgutil-pot && curl -L -o yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp && chmod +x yt-dlp
+    buildCommand: npm install && curl -L -o bgutil-pot https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/latest/download/bgutil-pot-linux-x86_64 && chmod +x bgutil-pot && curl -L -o yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp && chmod +x yt-dlp && (python3 -m venv --help >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq python3 python3-venv python3-pip)) && python3 -m venv .venv && .venv/bin/pip install --quiet --upgrade pip && .venv/bin/pip install --quiet yt-dlp bgutil-ytdlp-pot-provider
     startCommand: npm start
     envVars:
       - key: NODE_ENV

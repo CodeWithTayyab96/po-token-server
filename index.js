@@ -21,6 +21,8 @@ const PORT = process.env.PORT || process.env.SERVER_PORT || 4416;
 const INTERNAL_PORT = process.env.INTERNAL_PORT || 14416;
 const BIN = path.join(__dirname, 'bgutil-pot');
 const YTDLP_BIN = path.join(__dirname, 'yt-dlp');
+const PY_YTDLP_BIN = path.join(__dirname, '.venv', 'bin', 'yt-dlp');
+const POT_URL = 'http://127.0.0.1:' + INTERNAL_PORT;
 const RELEASE_URL = 'https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/latest/download/bgutil-pot-linux-x86_64';
 const YTDLP_URL = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp';
 const YT_PLAYER = 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
@@ -94,11 +96,21 @@ async function startWarp() {
 // { title, thumbnail, duration, download, format, site }.
 function runYtdlp(url, type, client) {
   return new Promise((resolve, reject) => {
+    // The mweb client needs a PO token, which only the Python yt-dlp can
+    // supply (the bgutil plugin is a Python plugin; the standalone binary
+    // has no Python). Use the venv yt-dlp with the plugin for mweb.
+    const useMweb = client === 'mweb' && fs.existsSync(PY_YTDLP_BIN);
+    const bin = useMweb ? PY_YTDLP_BIN : YTDLP_BIN;
     const args = ['-j', '--no-playlist', '--no-warnings', '--socket-timeout', '30'];
-    if (client && client !== 'default') args.push('--extractor-args', 'youtube:player_client=' + client);
+    if (useMweb) {
+      args.push('--extractor-args', 'youtube:player_client=mweb');
+      args.push('--extractor-args', 'youtubepot-bgutilhttp:base_url=' + POT_URL);
+    } else if (client && client !== 'default' && client !== 'mweb') {
+      args.push('--extractor-args', 'youtube:player_client=' + client);
+    }
     if (warpProxyUrl) args.push('--proxy', warpProxyUrl);
     args.push(url);
-    const child = spawn(YTDLP_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     let err = '';
     const timer = setTimeout(() => {
@@ -199,6 +211,7 @@ const server = http.createServer((req, res) => {
       warp: !WARP_ENABLED ? 'disabled' : (warpProxyUrl ? 'up' : 'down'),
       warpProxy: warpProxyUrl,
       ytdlp: fs.existsSync(YTDLP_BIN),
+      ytdlpPython: fs.existsSync(PY_YTDLP_BIN),
       uptime: Math.round(process.uptime()),
     }));
     return;
@@ -235,9 +248,10 @@ const server = http.createServer((req, res) => {
         res.end(JSON.stringify({ error: 'a YouTube URL is required' }));
         return;
       }
-      if (!fs.existsSync(YTDLP_BIN)) {
+      const needBin = client === 'mweb' ? PY_YTDLP_BIN : YTDLP_BIN;
+      if (!fs.existsSync(needBin)) {
         res.writeHead(503, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'yt-dlp is not installed on this server' }));
+        res.end(JSON.stringify({ error: client === 'mweb' ? 'the Python yt-dlp (mweb) is not installed on this server' : 'yt-dlp is not installed on this server' }));
         return;
       }
       try {
