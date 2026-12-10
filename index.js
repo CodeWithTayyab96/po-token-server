@@ -5,8 +5,9 @@
 // server on PORT that:
 //  - proxies /ping and /get_pot to the bgutil-pot binary,
 //  - proxies POST /youtubei to https://www.youtube.com/youtubei/v1/player,
-//  - serves POST /ytfetch: forwards one YouTube watch/player request via
-//    the URnetwork proxy (UR_PROXY_URL) when configured, else direct,
+//  - serves POST /ytfetch: forwards one YouTube watch/player request,
+//    exits in priority order: WARP first, the URnetwork proxy
+//    (UR_PROXY_URL) second, direct last,
 //  - serves POST /ytdlp: runs yt-dlp through the WARP proxy and returns a
 //    direct download URL for a YouTube video (audio or video).
 // DNS is resolved via Cloudflare 1.1.1.1.
@@ -14,9 +15,11 @@ const { spawn, execSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
+const https = require('https');
 const dns = require('dns');
 const warp = require('./warp');
 const { fetch: undiciFetch, ProxyAgent } = require('undici');
+const { SocksProxyAgent } = require('socks-proxy-agent');
 
 dns.setServers(['1.1.1.1']);
 
@@ -52,12 +55,82 @@ function getUrDispatcher() {
   return urDispatcher;
 }
 
-// Fetch a YouTube URL, via the URnetwork proxy when configured, else direct.
+// Fetch a URL via WARP (the local SOCKS5 proxy) using Node https, and
+// return it as a Response so callers use one shape. Set-Cookie headers
+// are appended one by one so getSetCookie() keeps them separate.
+function fetchViaWarp(url, options) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const agent = new SocksProxyAgent(warpProxyUrl);
+    const req = https.request({
+      hostname: u.hostname,
+      port: u.port || 443,
+      path: u.pathname + u.search,
+      method: (options && options.method) || 'GET',
+      headers: (options && options.headers) || {},
+      agent,
+      timeout: 30000,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const headers = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (k === 'set-cookie') {
+            const arr = Array.isArray(v) ? v : [v];
+            for (const c of arr) headers.append('set-cookie', c);
+          } else {
+            headers.set(k, Array.isArray(v) ? v.join(', ') : String(v));
+          }
+        }
+        resolve(new Response(Buffer.concat(chunks), { status: res.statusCode || 500, headers }));
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error('WARP fetch timed out')));
+    req.on('error', reject);
+    if (options && options.body) req.write(options.body);
+    req.end();
+  });
+}
+
+// A response that means this exit is flagged, so the next one is tried:
+// rate-limited, bot-checked, or a server/proxy error. A 400 or 404 is
+// about the request or the video, not the exit, so it is returned as-is.
+function isBlockedStatus(status) {
+  return status === 429 || status === 403 || status >= 500;
+}
+
+// Fetch a YouTube URL, exits in priority order: WARP first (free and
+// unlimited), the URnetwork residential proxy second, direct last. The
+// first exit that answers without a blocking failure wins; the exit
+// used is returned alongside so callers can report it.
 async function fetchYouTube(url, options) {
-  const dispatcher = getUrDispatcher();
-  return dispatcher
-    ? undiciFetch(url, Object.assign({}, options, { dispatcher }))
-    : undiciFetch(url, options);
+  const attempts = [];
+  if (warpProxyUrl) attempts.push('warp');
+  if (getUrDispatcher()) attempts.push('ur');
+  attempts.push('direct');
+  let lastRes = null;
+  let lastError = null;
+  let lastExit = 'direct';
+  for (const kind of attempts) {
+    try {
+      let res;
+      if (kind === 'warp') res = await fetchViaWarp(url, options);
+      else if (kind === 'ur') res = await undiciFetch(url, Object.assign({}, options, { dispatcher: getUrDispatcher() }));
+      else res = await undiciFetch(url, options);
+      lastExit = kind;
+      if (isBlockedStatus(res.status)) {
+        lastRes = res;
+        try { await res.text(); } catch (e) { /* ignore */ }
+        continue;
+      }
+      return { res, exit: kind };
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  if (lastRes) return { res: lastRes, exit: lastExit };
+  throw lastError || new Error('YouTube fetch failed');
 }
 
 function downloadBinary() {
@@ -200,11 +273,12 @@ function forward(req, res, targetUrl, extraHeaders, viaUr) {
     const body = Buffer.concat(chunks);
     try {
       const doFetch = viaUr ? fetchYouTube : fetch;
-      const r = await doFetch(targetUrl, {
+      const out = await doFetch(targetUrl, {
         method: req.method,
         headers: Object.assign({ 'Content-Type': 'application/json' }, extraHeaders || {}),
         body: body.length ? body : undefined,
       });
+      const r = viaUr ? out.res : out;
       const text = await r.text();
       res.writeHead(r.status, { 'Content-Type': r.headers.get('content-type') || 'application/json' });
       res.end(text);
@@ -262,13 +336,15 @@ const server = http.createServer((req, res) => {
     }, true);
     return;
   }
-  // POST /ytfetch: forward one YouTube request (watch page or player) via
-  // the URnetwork proxy when configured, else direct. The worker uses it
-  // so its VisionOS watch-page visit and player call leave from the
-  // residential exit instead of Cloudflare's flagged address.
+  // POST /ytfetch: forward one YouTube request (watch page or player),
+  // exits in priority order: WARP first, the URnetwork proxy second,
+  // direct last. The worker uses it so its VisionOS watch-page visit and
+  // player call leave from the best available exit instead of
+  // Cloudflare's flagged address.
   // Body: { url, method, headers, body }. Only youtube.com /watch (GET)
   // and /youtubei/v1/player (POST) are allowed. Answers with
-  // { status, headers, body } so the caller keeps cookies and HTML.
+  // { status, headers, body, exit } so the caller keeps cookies and HTML
+  // and can see which exit answered.
   if (u.pathname === '/ytfetch' && req.method === 'POST') {
     (async () => {
       let input;
@@ -302,9 +378,9 @@ const server = http.createServer((req, res) => {
       for (const k of Object.keys(given)) {
         if (allowedHeaders.includes(k.toLowerCase())) headers[k] = String(given[k]);
       }
-      let r;
+      let out;
       try {
-        r = await fetchYouTube(targetUrl.toString(), {
+        out = await fetchYouTube(targetUrl.toString(), {
           method,
           headers,
           body: (method === 'POST' && input.body) ? String(input.body) : undefined,
@@ -314,6 +390,7 @@ const server = http.createServer((req, res) => {
         res.end(JSON.stringify({ error: 'proxy failed: ' + e.message }));
         return;
       }
+      const r = out.res;
       const text = await r.text();
       const outHeaders = { 'content-type': r.headers.get('content-type') || '' };
       if (typeof r.headers.getSetCookie === 'function') {
@@ -322,7 +399,7 @@ const server = http.createServer((req, res) => {
         outHeaders['set-cookie'] = [r.headers.get('set-cookie')];
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ status: r.status, headers: outHeaders, body: text }));
+      res.end(JSON.stringify({ status: r.status, headers: outHeaders, body: text, exit: out.exit }));
     })();
     return;
   }

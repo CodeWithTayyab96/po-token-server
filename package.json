@@ -1,1 +1,1 @@
-{"dependencies":{"undici":"^6.0.0"},"description":"YouTube PO token provider server (Rust bgutil-pot) hosted on Render via a Node.js supervisor.","engines":{"node":">=18"},"main":"index.js","name":"po-token-server","scripts":{"start":"node index.js"},"version":"1.0.0"}
+{"dependencies":{"socks-proxy-agent":"^8.0.0","undici":"^6.0.0"},"description":"YouTube PO token provider server (Rust bgutil-pot) hosted on Render via a Node.js supervisor.","engines":{"node":">=18"},"main":"index.js","name":"po-token-server","scripts":{"start":"node index.js"},"version":"1.0.0"}
