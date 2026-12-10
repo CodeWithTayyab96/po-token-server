@@ -16,6 +16,7 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const https = require('https');
+const { Readable } = require('stream');
 const dns = require('dns');
 const warp = require('./warp');
 const { fetch: undiciFetch, ProxyAgent } = require('undici');
@@ -458,6 +459,63 @@ const server = http.createServer((req, res) => {
         res.writeHead(502, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: e.message }));
       }
+    })();
+    return;
+  }
+  // POST /mediafetch: fetch one media file and stream its bytes back.
+  // Only TikTok's media hosts are allowed, so this cannot be used as a
+  // general proxy. The bytes leave through the same exits as YouTube
+  // (WARP first, the URnetwork proxy second, direct last), which is what
+  // unblocks TikTok's CDN: it answers 403 to Cloudflare's address (the
+  // worker), but not to these exits. Body: { url }. Answers the bytes
+  // with the upstream content type, or a JSON error.
+  if (u.pathname === '/mediafetch' && req.method === 'POST') {
+    (async () => {
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: e.message }));
+        return;
+      }
+      let targetUrl;
+      try {
+        targetUrl = new URL(String(body.url || ''));
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'a valid URL is required' }));
+        return;
+      }
+      const host = targetUrl.hostname.toLowerCase();
+      const okHost = targetUrl.protocol === 'https:' && (host.endsWith('.tiktok.com') || host.endsWith('.tiktokcdn.com') || host.endsWith('.tiktokcdn-us.com'));
+      if (!okHost) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'only TikTok media hosts are allowed' }));
+        return;
+      }
+      let out;
+      try {
+        out = await fetchYouTube(targetUrl.toString(), {
+          method: 'GET',
+          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36', 'Accept': '*/*' },
+        });
+      } catch (e) {
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'media fetch failed: ' + e.message }));
+        return;
+      }
+      const r = out.res;
+      if (!r.ok || !r.body) {
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'media fetch failed: ' + r.status }));
+        return;
+      }
+      const headers = { 'Content-Type': r.headers.get('content-type') || 'application/octet-stream' };
+      const length = r.headers.get('content-length');
+      if (length) headers['Content-Length'] = length;
+      res.writeHead(200, headers);
+      Readable.fromWeb(r.body).pipe(res);
     })();
     return;
   }
