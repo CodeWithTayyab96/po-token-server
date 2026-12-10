@@ -199,16 +199,17 @@ async function startWarp() {
 // { title, thumbnail, duration, download, format, site }.
 function runYtdlp(url, type, client) {
   return new Promise((resolve, reject) => {
+    const isX = /(^|\.)(x\.com|twitter\.com)$/i.test(new URL(url).hostname);
     // The mweb client needs a PO token, which only the Python yt-dlp can
     // supply (the bgutil plugin is a Python plugin; the standalone binary
     // has no Python). Use the venv yt-dlp with the plugin for mweb.
-    const useMweb = client === 'mweb' && fs.existsSync(PY_YTDLP_BIN);
+    const useMweb = !isX && client === 'mweb' && fs.existsSync(PY_YTDLP_BIN);
     const bin = useMweb ? PY_YTDLP_BIN : YTDLP_BIN;
     const args = ['-j', '--no-playlist', '--no-warnings', '--socket-timeout', '30'];
     if (useMweb) {
       args.push('--extractor-args', 'youtube:player_client=mweb');
       args.push('--extractor-args', 'youtubepot-bgutilhttp:base_url=' + POT_URL);
-    } else if (client && client !== 'default' && client !== 'mweb') {
+    } else if (!isX && client && client !== 'default' && client !== 'mweb') {
       args.push('--extractor-args', 'youtube:player_client=' + client);
     }
     if (warpProxyUrl) args.push('--proxy', warpProxyUrl);
@@ -260,7 +261,7 @@ function runYtdlp(url, type, client) {
         duration: info.duration || null,
         download: picked.url,
         format: picked.format_id || null,
-        site: 'youtube',
+        site: isX ? 'x' : 'youtube',
       });
     });
   });
@@ -416,9 +417,9 @@ const server = http.createServer((req, res) => {
       const url = body.url;
       const type = body.type === 'video' ? 'video' : 'audio';
       const client = (typeof body.client === 'string' && /^[a-z0-9_]+$/.test(body.client)) ? body.client : 'default';
-      if (!url || typeof url !== 'string' || !/^https?:\/\/(www\.)?(youtube\.com|youtu\.be)\//.test(url)) {
+      if (!url || typeof url !== 'string' || !/^https?:\/\/(www\.)?(youtube\.com|youtu\.be|x\.com|twitter\.com)\//.test(url)) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'a YouTube URL is required' }));
+        res.end(JSON.stringify({ error: 'a YouTube or X URL is required' }));
         return;
       }
       const needBin = client === 'mweb' ? PY_YTDLP_BIN : YTDLP_BIN;
