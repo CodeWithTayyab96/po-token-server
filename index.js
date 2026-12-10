@@ -495,11 +495,12 @@ const server = http.createServer((req, res) => {
     })();
     return;
   }
-  // POST /ytdlp-download: download one TikTok video with yt-dlp and
-  // stream its bytes back. TikTok's CDN needs the session cookies and
-  // Referer that only yt-dlp sends, so fetching a bare media URL (the
-  // old /mediafetch idea) answers 403 even from a good address. Doing
-  // the whole download here, on one machine through WARP, is what works.
+  // POST /ytdlp-download: download one TikTok or Instagram video with
+  // yt-dlp and stream its bytes back. TikTok's CDN needs the session
+  // cookies and Referer that only yt-dlp sends, and Instagram's media
+  // needs the Referer too, so fetching a bare media URL (the old
+  // /mediafetch idea) answers 403 even from a good address. Doing the
+  // whole download here, on one machine through WARP, is what works.
   // Body: { url, type }. Answers the bytes with Content-Type,
   // Content-Disposition, X-Title and X-Thumbnail, or a JSON error.
   if (u.pathname === '/ytdlp-download' && req.method === 'POST') {
@@ -514,9 +515,9 @@ const server = http.createServer((req, res) => {
       }
       const url = body.url;
       const type = body.type === 'audio' ? 'audio' : 'video';
-      if (!url || typeof url !== 'string' || !/^https?:\/\/(www\.)?tiktok\.com\//.test(url)) {
+      if (!url || typeof url !== 'string' || !/^https?:\/\/(www\.)?(tiktok\.com|instagram\.com)\//.test(url)) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'a TikTok URL is required' }));
+        res.end(JSON.stringify({ error: 'a TikTok or Instagram URL is required' }));
         return;
       }
       if (!fs.existsSync(YTDLP_BIN)) {
@@ -549,6 +550,15 @@ const server = http.createServer((req, res) => {
         if (!picked) {
           combined.sort((a, b) => (a.width || 0) - (b.width || 0));
           picked = combined[0] || null;
+        }
+        // Instagram's progressive mp4s report no codec info at all (and
+        // no width/height), so the codec filter above skips them. They
+        // are direct https files, already video+audio, so take one if no
+        // combined format was found. (DASH video+audio would need a merge
+        // and is only a fallback here.)
+        if (!picked) {
+          const prog = formats.filter((f) => f.protocol === 'https' && f.ext === 'mp4' && f.url && !(String(f.format_id || '').startsWith('dash')));
+          picked = prog[0] || null;
         }
       }
       if (!picked) {
