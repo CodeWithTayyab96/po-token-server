@@ -16,7 +16,6 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const https = require('https');
-const { Readable } = require('stream');
 const dns = require('dns');
 const warp = require('./warp');
 const { fetch: undiciFetch, ProxyAgent } = require('undici');
@@ -290,6 +289,40 @@ function runYtdlp(url, type, client) {
   });
 }
 
+// Run yt-dlp -j for any URL through WARP and return the parsed info.
+// Unlike runYtdlp, this returns the full info (title, thumbnail, formats)
+// instead of picking a download URL, so the caller can download the bytes
+// itself. Used by /ytdlp-download for TikTok.
+function runYtdlpInfo(url) {
+  return new Promise((resolve, reject) => {
+    const args = ['-j', '--no-playlist', '--no-warnings', '--socket-timeout', '30'];
+    if (warpProxyUrl) args.push('--proxy', warpProxyUrl);
+    args.push(url);
+    const child = spawn(YTDLP_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch (e) { /* ignore */ }
+      reject(new Error('yt-dlp timed out after 90s'));
+    }, 90000);
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('error', (e) => { clearTimeout(timer); reject(new Error('yt-dlp failed to start: ' + e.message)); });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        const msg = (err || out).trim().split('\n').pop() || ('exit code ' + code);
+        return reject(new Error('yt-dlp failed: ' + msg));
+      }
+      try {
+        resolve(JSON.parse(out));
+      } catch (e) {
+        reject(new Error('yt-dlp returned unparsable output'));
+      }
+    });
+  });
+}
+
 function forward(req, res, targetUrl, extraHeaders, viaUr) {
   const chunks = [];
   req.on('data', (c) => chunks.push(c));
@@ -462,14 +495,14 @@ const server = http.createServer((req, res) => {
     })();
     return;
   }
-  // POST /mediafetch: fetch one media file and stream its bytes back.
-  // Only TikTok's media hosts are allowed, so this cannot be used as a
-  // general proxy. The bytes leave through the same exits as YouTube
-  // (WARP first, the URnetwork proxy second, direct last), which is what
-  // unblocks TikTok's CDN: it answers 403 to Cloudflare's address (the
-  // worker), but not to these exits. Body: { url }. Answers the bytes
-  // with the upstream content type, or a JSON error.
-  if (u.pathname === '/mediafetch' && req.method === 'POST') {
+  // POST /ytdlp-download: download one TikTok video with yt-dlp and
+  // stream its bytes back. TikTok's CDN needs the session cookies and
+  // Referer that only yt-dlp sends, so fetching a bare media URL (the
+  // old /mediafetch idea) answers 403 even from a good address. Doing
+  // the whole download here, on one machine through WARP, is what works.
+  // Body: { url, type }. Answers the bytes with Content-Type,
+  // Content-Disposition, X-Title and X-Thumbnail, or a JSON error.
+  if (u.pathname === '/ytdlp-download' && req.method === 'POST') {
     (async () => {
       let body;
       try {
@@ -479,43 +512,87 @@ const server = http.createServer((req, res) => {
         res.end(JSON.stringify({ error: e.message }));
         return;
       }
-      let targetUrl;
+      const url = body.url;
+      const type = body.type === 'audio' ? 'audio' : 'video';
+      if (!url || typeof url !== 'string' || !/^https?:\/\/(www\.)?tiktok\.com\//.test(url)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'a TikTok URL is required' }));
+        return;
+      }
+      if (!fs.existsSync(YTDLP_BIN)) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'yt-dlp is not installed on this server' }));
+        return;
+      }
+      let info;
       try {
-        targetUrl = new URL(String(body.url || ''));
+        info = await runYtdlpInfo(url);
       } catch (e) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'a valid URL is required' }));
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: e.message }));
         return;
       }
-      const host = targetUrl.hostname.toLowerCase();
-      const okHost = targetUrl.protocol === 'https:' && (host.endsWith('.tiktok.com') || host.endsWith('.tiktokcdn.com') || host.endsWith('.tiktokcdn-us.com'));
-      if (!okHost) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'only TikTok media hosts are allowed' }));
+      const formats = info.formats || [];
+      let picked = null;
+      if (type === 'audio') {
+        const audio = formats.filter((f) => f.acodec && f.acodec !== 'none' && (!f.vcodec || f.vcodec === 'none') && f.url);
+        audio.sort((a, b) => (b.abr || 0) - (a.abr || 0));
+        picked = audio[0] || null;
+      } else {
+        // TikTok clips are vertical: judge by the short side (width), not
+        // height. Prefer a combined (video+audio) file at or under 720
+        // wide, else the smallest combined file.
+        const combined = formats.filter((f) => f.vcodec && f.vcodec !== 'none' && f.acodec && f.acodec !== 'none' && f.url);
+        const small = combined.filter((f) => (f.width || 0) <= 720);
+        small.sort((a, b) => (b.width || 0) - (a.width || 0));
+        picked = small[0] || null;
+        if (!picked) {
+          combined.sort((a, b) => (a.width || 0) - (b.width || 0));
+          picked = combined[0] || null;
+        }
+      }
+      if (!picked) {
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'yt-dlp found no downloadable format' }));
         return;
       }
-      let out;
+      const tmpFile = path.join('/tmp', 'tiktok-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.mp4');
       try {
-        out = await fetchYouTube(targetUrl.toString(), {
-          method: 'GET',
-          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36', 'Accept': '*/*' },
+        await new Promise((resolve, reject) => {
+          const child = spawn(YTDLP_BIN, ['-f', picked.format_id, '-o', tmpFile, '--no-warnings', '--no-progress', url], {
+            env: { ...process.env, all_proxy: WARP_PROXY, ALL_PROXY: WARP_PROXY },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let err = '';
+          child.stderr.on('data', (d) => { err += d.toString(); });
+          child.on('error', reject);
+          child.on('close', (code) => {
+            if (code === 0 && fs.existsSync(tmpFile) && fs.statSync(tmpFile).size > 0) resolve();
+            else reject(new Error('yt-dlp download failed' + (err ? ': ' + err.slice(0, 200) : '')));
+          });
         });
       } catch (e) {
+        try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch {}
         res.writeHead(502, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'media fetch failed: ' + e.message }));
+        res.end(JSON.stringify({ error: e.message }));
         return;
       }
-      const r = out.res;
-      if (!r.ok || !r.body) {
-        res.writeHead(502, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'media fetch failed: ' + r.status }));
-        return;
-      }
-      const headers = { 'Content-Type': r.headers.get('content-type') || 'application/octet-stream' };
-      const length = r.headers.get('content-length');
-      if (length) headers['Content-Length'] = length;
-      res.writeHead(200, headers);
-      Readable.fromWeb(r.body).pipe(res);
+      const title = info.title || 'TikTok Video';
+      const thumb = info.thumbnail || '';
+      const slug = String(title).normalize('NFKD').replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+/, '').slice(0, 80).replace(/-+$/, '') || 'download';
+      const ext = type === 'audio' ? 'mp3' : 'mp4';
+      const size = fs.statSync(tmpFile).size;
+      res.writeHead(200, {
+        'Content-Type': type === 'audio' ? 'audio/mpeg' : 'video/mp4',
+        'Content-Disposition': `attachment; filename="${slug}.${ext}"`,
+        'X-Title': encodeURIComponent(title),
+        'X-Thumbnail': thumb,
+        'Content-Length': String(size),
+      });
+      const stream = fs.createReadStream(tmpFile);
+      stream.on('close', () => { try { fs.unlinkSync(tmpFile); } catch {} });
+      stream.on('error', () => { try { fs.unlinkSync(tmpFile); } catch {} });
+      stream.pipe(res);
     })();
     return;
   }
