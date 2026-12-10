@@ -253,6 +253,28 @@ function runYtdlp(url, type, client) {
           anyVideo.sort((a, b) => (b.height || 0) - (a.height || 0));
           picked = anyVideo[0] || null;
         }
+        // Prefer a direct file over an HLS playlist: a direct mp4 is what
+        // a bot can send as-is. X's direct mp4s report no vcodec/acodec,
+        // so the codec filter above skips them and lands on HLS; if the
+        // pick is HLS but a direct file exists, take the tallest direct
+        // file at or under 720p instead. Broadcasts are HLS-only and keep
+        // the HLS pick.
+        const isHls = (f) => f && (f.protocol === 'm3u8_native' || f.protocol === 'm3u8' || (f.url || '').endsWith('.m3u8'));
+        if (isHls(picked)) {
+          const directVideo = formats.filter((f) => !isHls(f) && f.url && (f.height || 0) > 0);
+          const direct720 = directVideo.filter((f) => (f.height || 0) <= 720);
+          direct720.sort((a, b) => (b.height || 0) - (a.height || 0));
+          picked = direct720[0] || null;
+          if (!picked) {
+            directVideo.sort((a, b) => (b.height || 0) - (a.height || 0));
+            picked = directVideo[0] || null;
+          }
+          if (!picked) {
+            const anyVideo = formats.filter((f) => f.vcodec && f.vcodec !== 'none' && f.url);
+            anyVideo.sort((a, b) => (b.height || 0) - (a.height || 0));
+            picked = anyVideo[0] || null;
+          }
+        }
       }
       if (!picked || !picked.url) return reject(new Error('yt-dlp found no usable format'));
       resolve({
