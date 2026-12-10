@@ -5,6 +5,8 @@
 // server on PORT that:
 //  - proxies /ping and /get_pot to the bgutil-pot binary,
 //  - proxies POST /youtubei to https://www.youtube.com/youtubei/v1/player,
+//  - serves POST /ytfetch: forwards one YouTube watch/player request via
+//    the URnetwork proxy (UR_PROXY_URL) when configured, else direct,
 //  - serves POST /ytdlp: runs yt-dlp through the WARP proxy and returns a
 //    direct download URL for a YouTube video (audio or video).
 // DNS is resolved via Cloudflare 1.1.1.1.
@@ -14,6 +16,7 @@ const path = require('path');
 const http = require('http');
 const dns = require('dns');
 const warp = require('./warp');
+const { fetch: undiciFetch, ProxyAgent } = require('undici');
 
 dns.setServers(['1.1.1.1']);
 
@@ -29,6 +32,33 @@ const YT_PLAYER = 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false'
 const WARP_ENABLED = process.env.WARP !== '0';
 
 let warpProxyUrl = null;
+
+// URnetwork residential exit (optional). Set UR_PROXY_URL on the host to
+// the HTTPS proxy URL (never commit it). When set, YouTube requests leave
+// through that residential address instead of this server's datacenter
+// address; when unset, they go direct as before.
+const UR_PROXY_URL = (process.env.UR_PROXY_URL || '').trim();
+let urDispatcher = null;
+function getUrDispatcher() {
+  if (!UR_PROXY_URL) return null;
+  if (!urDispatcher) {
+    try {
+      urDispatcher = new ProxyAgent(UR_PROXY_URL);
+    } catch (e) {
+      console.error('UR proxy URL invalid: ' + e.message);
+      return null;
+    }
+  }
+  return urDispatcher;
+}
+
+// Fetch a YouTube URL, via the URnetwork proxy when configured, else direct.
+async function fetchYouTube(url, options) {
+  const dispatcher = getUrDispatcher();
+  return dispatcher
+    ? undiciFetch(url, Object.assign({}, options, { dispatcher }))
+    : undiciFetch(url, options);
+}
 
 function downloadBinary() {
   console.log('bgutil-pot binary not found, downloading from the official release...');
@@ -163,13 +193,14 @@ function runYtdlp(url, type, client) {
   });
 }
 
-function forward(req, res, targetUrl, extraHeaders) {
+function forward(req, res, targetUrl, extraHeaders, viaUr) {
   const chunks = [];
   req.on('data', (c) => chunks.push(c));
   req.on('end', async () => {
     const body = Buffer.concat(chunks);
     try {
-      const r = await fetch(targetUrl, {
+      const doFetch = viaUr ? fetchYouTube : fetch;
+      const r = await doFetch(targetUrl, {
         method: req.method,
         headers: Object.assign({ 'Content-Type': 'application/json' }, extraHeaders || {}),
         body: body.length ? body : undefined,
@@ -210,6 +241,7 @@ const server = http.createServer((req, res) => {
     res.end(JSON.stringify({
       warp: !WARP_ENABLED ? 'disabled' : (warpProxyUrl ? 'up' : 'down'),
       warpProxy: warpProxyUrl,
+      urProxy: UR_PROXY_URL ? 'configured' : 'unset',
       ytdlp: fs.existsSync(YTDLP_BIN),
       ytdlpPython: fs.existsSync(PY_YTDLP_BIN),
       uptime: Math.round(process.uptime()),
@@ -227,7 +259,71 @@ const server = http.createServer((req, res) => {
       'X-YouTube-Client-Version': '2.20261125.00.00',
       'Origin': 'https://www.youtube.com',
       'Referer': 'https://www.youtube.com/',
-    });
+    }, true);
+    return;
+  }
+  // POST /ytfetch: forward one YouTube request (watch page or player) via
+  // the URnetwork proxy when configured, else direct. The worker uses it
+  // so its VisionOS watch-page visit and player call leave from the
+  // residential exit instead of Cloudflare's flagged address.
+  // Body: { url, method, headers, body }. Only youtube.com /watch (GET)
+  // and /youtubei/v1/player (POST) are allowed. Answers with
+  // { status, headers, body } so the caller keeps cookies and HTML.
+  if (u.pathname === '/ytfetch' && req.method === 'POST') {
+    (async () => {
+      let input;
+      try {
+        input = await readJsonBody(req);
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: e.message }));
+        return;
+      }
+      const method = String(input.method || 'GET').toUpperCase();
+      let targetUrl;
+      try {
+        targetUrl = new URL(String(input.url || ''));
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'a valid URL is required' }));
+        return;
+      }
+      const okHost = targetUrl.protocol === 'https:' && (targetUrl.hostname === 'www.youtube.com' || targetUrl.hostname === 'youtube.com');
+      const okPath = (targetUrl.pathname === '/watch' && method === 'GET') ||
+        (targetUrl.pathname === '/youtubei/v1/player' && method === 'POST');
+      if (!okHost || !okPath) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'only YouTube watch and player requests are allowed' }));
+        return;
+      }
+      const allowedHeaders = ['content-type', 'user-agent', 'cookie', 'x-youtube-client-name', 'x-youtube-client-version', 'x-goog-visitor-id', 'origin', 'referer', 'accept-language'];
+      const headers = {};
+      const given = (input.headers && typeof input.headers === 'object') ? input.headers : {};
+      for (const k of Object.keys(given)) {
+        if (allowedHeaders.includes(k.toLowerCase())) headers[k] = String(given[k]);
+      }
+      let r;
+      try {
+        r = await fetchYouTube(targetUrl.toString(), {
+          method,
+          headers,
+          body: (method === 'POST' && input.body) ? String(input.body) : undefined,
+        });
+      } catch (e) {
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'proxy failed: ' + e.message }));
+        return;
+      }
+      const text = await r.text();
+      const outHeaders = { 'content-type': r.headers.get('content-type') || '' };
+      if (typeof r.headers.getSetCookie === 'function') {
+        outHeaders['set-cookie'] = r.headers.getSetCookie();
+      } else if (r.headers.get('set-cookie')) {
+        outHeaders['set-cookie'] = [r.headers.get('set-cookie')];
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: r.status, headers: outHeaders, body: text }));
+    })();
     return;
   }
   if (u.pathname === '/ytdlp' && req.method === 'POST') {
