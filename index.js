@@ -559,8 +559,10 @@ const server = http.createServer((req, res) => {
       const tmpFile = path.join('/tmp', 'tiktok-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.mp4');
       try {
         await new Promise((resolve, reject) => {
-          const child = spawn(YTDLP_BIN, ['-f', picked.format_id, '-o', tmpFile, '--no-warnings', '--no-progress', url], {
-            env: { ...process.env, all_proxy: WARP_PROXY, ALL_PROXY: WARP_PROXY },
+          const dlArgs = ['-f', picked.format_id, '-o', tmpFile, '--no-warnings', '--no-progress'];
+          if (warpProxyUrl) dlArgs.push('--proxy', warpProxyUrl);
+          dlArgs.push(url);
+          const child = spawn(YTDLP_BIN, dlArgs, {
             stdio: ['ignore', 'pipe', 'pipe'],
           });
           let err = '';
