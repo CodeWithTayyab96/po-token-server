@@ -18,8 +18,9 @@ const http = require('http');
 const https = require('https');
 const dns = require('dns');
 const warp = require('./warp');
-const { fetch: undiciFetch, ProxyAgent } = require('undici');
+const { fetch: undiciFetch } = require('undici');
 const { SocksProxyAgent } = require('socks-proxy-agent');
+const { HttpsProxyAgent } = require('https-proxy-agent');
 
 dns.setServers(['1.1.1.1']);
 
@@ -41,27 +42,41 @@ let warpProxyUrl = null;
 // through that residential address instead of this server's datacenter
 // address; when unset, they go direct as before.
 const UR_PROXY_URL = (process.env.UR_PROXY_URL || '').trim();
-let urDispatcher = null;
-function getUrDispatcher() {
+let urAgent = null;
+function getUrAgent() {
   if (!UR_PROXY_URL) return null;
-  if (!urDispatcher) {
+  if (!urAgent) {
     try {
-      urDispatcher = new ProxyAgent(UR_PROXY_URL);
+      // HttpsProxyAgent, not undici's ProxyAgent: the UR exit is an
+      // HTTPS proxy (TLS to the proxy itself), which undici's agent
+      // does not speak, so every UR attempt failed before egress.
+      urAgent = new HttpsProxyAgent(UR_PROXY_URL);
     } catch (e) {
       console.error('UR proxy URL invalid: ' + e.message);
       return null;
     }
   }
-  return urDispatcher;
+  return urAgent;
 }
 
-// Fetch a URL via WARP (the local SOCKS5 proxy) using Node https, and
-// return it as a Response so callers use one shape. Set-Cookie headers
-// are appended one by one so getSetCookie() keeps them separate.
-function fetchViaWarp(url, options) {
+// Error text with the proxy value and host scrubbed out, safe to return
+// in diagnostics.
+function scrubProxy(text) {
+  let out = String(text || '');
+  if (UR_PROXY_URL) {
+    out = out.split(UR_PROXY_URL).join('[proxy]');
+    try { out = out.split(new URL(UR_PROXY_URL).hostname).join('[proxy-host]'); } catch (e) { /* ignore */ }
+  }
+  return out.slice(0, 200);
+}
+
+// Fetch a URL via a proxy agent (WARP SOCKS5 or the UR HTTPS proxy)
+// using Node https, and return it as a Response so callers use one
+// shape. Set-Cookie headers are appended one by one so getSetCookie()
+// keeps them separate.
+function fetchViaAgent(url, options, agent) {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
-    const agent = new SocksProxyAgent(warpProxyUrl);
     const req = https.request({
       hostname: u.hostname,
       port: u.port || 443,
@@ -86,7 +101,7 @@ function fetchViaWarp(url, options) {
         resolve(new Response(Buffer.concat(chunks), { status: res.statusCode || 500, headers }));
       });
     });
-    req.on('timeout', () => req.destroy(new Error('WARP fetch timed out')));
+    req.on('timeout', () => req.destroy(new Error('proxy fetch timed out')));
     req.on('error', reject);
     if (options && options.body) req.write(options.body);
     req.end();
@@ -133,21 +148,25 @@ function isBlockedBody(url, text) {
 async function fetchYouTube(url, options) {
   const attempts = [];
   if (warpProxyUrl) attempts.push('warp');
-  if (getUrDispatcher()) attempts.push('ur');
+  if (getUrAgent()) attempts.push('ur');
   attempts.push('direct');
   let last = null;
   let lastError = null;
+  const tried = [];
   for (const kind of attempts) {
     try {
       let res;
-      if (kind === 'warp') res = await fetchViaWarp(url, options);
-      else if (kind === 'ur') res = await undiciFetch(url, Object.assign({}, options, { dispatcher: getUrDispatcher() }));
+      if (kind === 'warp') res = await fetchViaAgent(url, options, new SocksProxyAgent(warpProxyUrl));
+      else if (kind === 'ur') res = await fetchViaAgent(url, options, getUrAgent());
       else res = await undiciFetch(url, options);
       const text = await res.text();
-      last = { res, exit: kind, text };
-      if (isBlockedStatus(res.status) || isBlockedBody(url, text)) continue;
+      const blocked = isBlockedStatus(res.status) || isBlockedBody(url, text);
+      tried.push({ exit: kind, status: res.status, blocked });
+      last = { res, exit: kind, text, attempts: tried };
+      if (blocked) continue;
       return last;
     } catch (e) {
+      tried.push({ exit: kind, error: scrubProxy(e.message) });
       lastError = e;
     }
   }
@@ -492,7 +511,7 @@ const server = http.createServer((req, res) => {
         outHeaders['set-cookie'] = [r.headers.get('set-cookie')];
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ status: r.status, headers: outHeaders, body: text, exit: out.exit }));
+      res.end(JSON.stringify({ status: r.status, headers: outHeaders, body: text, exit: out.exit, attempts: out.attempts }));
     })();
     return;
   }
