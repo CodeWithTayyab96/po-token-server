@@ -100,36 +100,58 @@ function isBlockedStatus(status) {
   return status === 429 || status === 403 || status >= 500;
 }
 
+// The bot check rarely arrives as an HTTP error: the player answers 200
+// with playabilityStatus LOGIN_REQUIRED ("Sign in to confirm you're not
+// a bot"), and the watch page embeds that same player response in its
+// HTML. Status-only fallthrough therefore never left a flagged WARP
+// exit for the residential one. A bot-checked body counts as blocked
+// too. A genuinely unavailable video (private, removed, age-gated)
+// carries a different reason and is returned as-is.
+function isBlockedBody(url, text) {
+  if (!text) return false;
+  if (url.includes('/youtubei/v1/player')) {
+    try {
+      const ps = JSON.parse(text).playabilityStatus;
+      if (ps && ps.status === 'LOGIN_REQUIRED') return true;
+      if (ps && ps.status && ps.status !== 'OK' &&
+          /bot|sign in to confirm/i.test(ps.reason || '')) return true;
+    } catch (e) { /* not JSON: not a bot check we can name */ }
+    return false;
+  }
+  if (url.includes('/watch')) {
+    if (/"playabilityStatus":\{"status":"LOGIN_REQUIRED"/.test(text)) return true;
+    if (!text.includes('"visitorData"')) return true;
+  }
+  return false;
+}
+
 // Fetch a YouTube URL, exits in priority order: WARP first (free and
 // unlimited), the URnetwork residential proxy second, direct last. The
 // first exit that answers without a blocking failure wins; the exit
-// used is returned alongside so callers can report it.
+// used and the body text are returned alongside so callers can report
+// the exit and need not re-read a consumed body.
 async function fetchYouTube(url, options) {
   const attempts = [];
   if (warpProxyUrl) attempts.push('warp');
   if (getUrDispatcher()) attempts.push('ur');
   attempts.push('direct');
-  let lastRes = null;
+  let last = null;
   let lastError = null;
-  let lastExit = 'direct';
   for (const kind of attempts) {
     try {
       let res;
       if (kind === 'warp') res = await fetchViaWarp(url, options);
       else if (kind === 'ur') res = await undiciFetch(url, Object.assign({}, options, { dispatcher: getUrDispatcher() }));
       else res = await undiciFetch(url, options);
-      lastExit = kind;
-      if (isBlockedStatus(res.status)) {
-        lastRes = res;
-        try { await res.text(); } catch (e) { /* ignore */ }
-        continue;
-      }
-      return { res, exit: kind };
+      const text = await res.text();
+      last = { res, exit: kind, text };
+      if (isBlockedStatus(res.status) || isBlockedBody(url, text)) continue;
+      return last;
     } catch (e) {
       lastError = e;
     }
   }
-  if (lastRes) return { res: lastRes, exit: lastExit };
+  if (last) return last;
   throw lastError || new Error('YouTube fetch failed');
 }
 
@@ -197,7 +219,20 @@ async function startWarp() {
 // type: 'audio' or 'video'. client: optional YouTube player client
 // ('android', 'ios', 'tv', 'web', ...). Returns
 // { title, thumbnail, duration, download, format, site }.
-function runYtdlp(url, type, client) {
+// WARP first; a bot-check failure retries once through the URnetwork
+// residential exit (metadata only: the media URL yt-dlp returns is
+// fetched by the caller, not through the proxy).
+async function runYtdlp(url, type, client) {
+  try {
+    return await runYtdlpOnce(url, type, client, warpProxyUrl);
+  } catch (e) {
+    const blocked = /bot|sign in to confirm|LOGIN_REQUIRED|HTTP Error 403|HTTP Error 429/i.test(e.message);
+    if (!blocked || !UR_PROXY_URL) throw e;
+    return runYtdlpOnce(url, type, client, UR_PROXY_URL);
+  }
+}
+
+function runYtdlpOnce(url, type, client, proxyUrl) {
   return new Promise((resolve, reject) => {
     const isX = /(^|\.)(x\.com|twitter\.com)$/i.test(new URL(url).hostname);
     // The mweb client needs a PO token, which only the Python yt-dlp can
@@ -212,7 +247,7 @@ function runYtdlp(url, type, client) {
     } else if (!isX && client && client !== 'default' && client !== 'mweb') {
       args.push('--extractor-args', 'youtube:player_client=' + client);
     }
-    if (warpProxyUrl) args.push('--proxy', warpProxyUrl);
+    if (proxyUrl) args.push('--proxy', proxyUrl);
     args.push(url);
     const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
@@ -227,7 +262,8 @@ function runYtdlp(url, type, client) {
     child.on('close', (code) => {
       clearTimeout(timer);
       if (code !== 0) {
-        const msg = (err || out).trim().split('\n').pop() || ('exit code ' + code);
+        let msg = (err || out).trim().split('\n').pop() || ('exit code ' + code);
+        if (UR_PROXY_URL) msg = msg.split(UR_PROXY_URL).join('[proxy]');
         return reject(new Error('yt-dlp failed: ' + msg));
       }
       let info;
@@ -336,7 +372,7 @@ function forward(req, res, targetUrl, extraHeaders, viaUr) {
         body: body.length ? body : undefined,
       });
       const r = viaUr ? out.res : out;
-      const text = await r.text();
+      const text = viaUr ? out.text : await r.text();
       res.writeHead(r.status, { 'Content-Type': r.headers.get('content-type') || 'application/json' });
       res.end(text);
     } catch (e) {
@@ -448,7 +484,7 @@ const server = http.createServer((req, res) => {
         return;
       }
       const r = out.res;
-      const text = await r.text();
+      const text = out.text;
       const outHeaders = { 'content-type': r.headers.get('content-type') || '' };
       if (typeof r.headers.getSetCookie === 'function') {
         outHeaders['set-cookie'] = r.headers.getSetCookie();
